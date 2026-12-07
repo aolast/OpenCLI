@@ -1,7 +1,6 @@
 /**
  * Project Nowcoder frequencyData without conflating a real zero with a
- * missing or malformed field. This function is serialized into the browser
- * evaluation context, so it must remain self-contained.
+ * missing or malformed field.
  */
 export function projectNowcoderMetrics(frequencyData) {
     const source = frequencyData && typeof frequencyData === 'object'
@@ -12,10 +11,10 @@ export function projectNowcoderMetrics(frequencyData) {
             if (!Object.prototype.hasOwnProperty.call(source, key))
                 continue;
             const raw = source[key];
-            if (raw == null || raw === '')
+            if (typeof raw !== 'number' && (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())))
                 continue;
             const value = typeof raw === 'number' ? raw : Number(String(raw).trim());
-            if (Number.isInteger(value) && value >= 0) {
+            if (Number.isSafeInteger(value) && value >= 0) {
                 return { value, status: 'available' };
             }
         }

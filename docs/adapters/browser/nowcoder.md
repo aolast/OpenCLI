@@ -13,7 +13,7 @@
 | `opencli nowcoder creators` | Top content creators leaderboard |
 | `opencli nowcoder companies` | Hot companies for interview prep |
 | `opencli nowcoder jobs` | Career category listing |
-| `opencli nowcoder search <query>` | Full-text search (type: all/post/question/user/job) |
+| `opencli nowcoder search <query>` | Search content and moment posts (type: post/all; default: post) |
 | `opencli nowcoder suggest <query>` | Search suggestions |
 | `opencli nowcoder experience` | Interview experience posts |
 | `opencli nowcoder referral` | Internal referral posts |
@@ -21,7 +21,7 @@
 | `opencli nowcoder papers` | Interview question bank by company & job |
 | `opencli nowcoder practice` | Categorized practice questions with progress |
 | `opencli nowcoder notifications` | Unread message summary |
-| `opencli nowcoder detail <id>` | Post detail view (supports ID / UUID / URL) |
+| `opencli nowcoder detail <id>` | Content or moment detail (numeric ID, UUID, or canonical URL) |
 | `opencli nowcoder comments <id>` | Mine comments, authors, and reply relationships |
 
 ## Usage Examples
@@ -84,14 +84,14 @@ A truncated reply whose ancestor is absent keeps its `parent_id`, returns `depth
 - **Public commands** (hot, trending, topics, recommend, creators, companies, jobs, comments): No login required
 - **Cookie commands** (all others): Chrome running and **logged into** nowcoder.com, [Browser Bridge extension](/guide/browser-bridge) installed
 
-## Post entity types
+## Post identity
 
-Nowcoder feeds can mix two different post entities, including within `nowcoder experience`:
+Nowcoder post feeds contain two distinct entities. `search` and `experience` identify them from the service's `contentType` discriminator and return `post_type`, a round-trippable `id`, `uuid`, `entity_id`, canonical `url`, stable author fields, and the entity's creation time.
 
-- `post_type: content` is long-form content. Its round-trippable `id` is numeric, its canonical URL is `/discuss/<id>`, and its timestamp comes from `createTime`.
-- `post_type: moment` is a feed discussion/moment. Its round-trippable `id` is the UUID, its canonical URL is `/feed/main/detail/<uuid>`, and its timestamp comes from `createdAt`.
+- `content` uses a numeric `id`, `/discuss/<id>`, the content-data detail endpoint, and `createTime`.
+- `moment` uses its 32-character UUID as `id`, `/feed/main/detail/<uuid>`, the moment-data detail endpoint, and `createdAt`.
 
-`search` and `experience` return `post_type`, `id`, `uuid`, `entity_id`, and `url`. Pass `id` or `url` directly to `nowcoder detail`; do not substitute a content UUID into `/discuss/<uuid>`.
+Pass the returned `id` or `url` to `nowcoder detail`. A content UUID is metadata and is not a valid `/discuss/` identifier; a moment's numeric `entity_id` is not accepted by the moment detail endpoint.
 
 ## Detail interaction metrics
 

@@ -1,41 +1,32 @@
-import { cli } from '@jackwener/opencli/registry';
-import { parseNowcoderPostTarget, projectNowcoderDetail } from './output.js';
-import { projectNowcoderMetrics } from './metrics.js';
+import { cli, Strategy } from '@jackwener/opencli/registry';
+import {
+    fetchNowcoderData,
+    parseNowcoderPostTarget,
+    projectNowcoderDetail,
+} from './posts.js';
 
 cli({
     site: 'nowcoder',
     name: 'detail',
     access: 'read',
-    description: 'Content or moment detail (use the ID, UUID, or URL returned by list commands)',
+    description: 'Content or moment detail (use an ID or URL returned by search/experience)',
     domain: 'www.nowcoder.com',
+    strategy: Strategy.COOKIE,
+    browser: true,
+    navigateBefore: false,
     args: [
-        { name: 'id', positional: true, required: true, help: 'Post ID, UUID, or URL' },
+        { name: 'id', positional: true, required: true, help: 'Numeric content ID, moment UUID, or canonical URL' },
     ],
-    columns: [
-        'post_type', 'id', 'uuid', 'entity_id', 'url',
-        'title', 'author', 'author_id', 'author_url', 'school', 'content',
-        'likes', 'likes_status',
-        'collects', 'collects_status',
-        'comments', 'comments_status',
-        'shares', 'shares_status',
-        'views', 'views_status',
-        'time', 'location',
-    ],
-    pipeline: [
-        { navigate: 'https://www.nowcoder.com' },
-        { evaluate: `(async () => {
-  const raw = \${{ args.id | json }};
-  const base = 'https://gw-c.nowcoder.com';
-  const parseTarget = ${parseNowcoderPostTarget.toString()};
-  const projectDetail = ${projectNowcoderDetail.toString()};
-  const projectMetrics = ${projectNowcoderMetrics.toString()};
-  const target = parseTarget(raw);
-  const endpoint = target.post_type === 'moment' ? 'moment-data' : 'content-data';
-  const r = await fetch(base + '/api/sparta/detail/' + endpoint + '/detail/' + encodeURIComponent(target.value), {credentials: 'include'});
-  const d = await r.json();
-  if (!d.success || !d.data) throw new Error((d.msg || 'Post not found') + ': ' + target.value);
-  return [{...projectDetail(d.data, target.post_type), ...projectMetrics(d.data.frequencyData)}];
-})()
-` },
-    ],
+    columns: ['post_type', 'id', 'uuid', 'entity_id', 'url', 'title', 'author', 'author_id', 'author_url', 'school', 'content', 'likes', 'likes_status', 'collects', 'collects_status', 'comments', 'comments_status', 'shares', 'shares_status', 'views', 'views_status', 'time', 'location'],
+    func: async (page, args) => {
+        const target = parseNowcoderPostTarget(args.id);
+        const endpoint = target.post_type === 'content' ? 'content-data' : 'moment-data';
+        const data = await fetchNowcoderData(
+            page,
+            `https://gw-c.nowcoder.com/api/sparta/detail/${endpoint}/detail/${encodeURIComponent(target.value)}`,
+            { timeoutMs: 15_000 },
+            'Nowcoder detail request',
+        );
+        return [projectNowcoderDetail(data, target)];
+    },
 });

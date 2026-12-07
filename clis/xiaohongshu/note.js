@@ -7,13 +7,10 @@
  * Requires a full Xiaohongshu note URL with xsec_token.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { AuthRequiredError, CliError, EmptyResultError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { parseNoteId, buildNoteUrl } from './note-helpers.js';
-/**
- * Host-agnostic IIFE that scrapes note content plus stable identity, publish
- * time, and ordered media from the rendered page and its hydration state.
- * Exported so the rednote adapter can reuse the same selector set.
- */
+import { readXhsDetailPage } from './risk-control.js';
+/** Extract stable note metadata, ordered media, and rendered interaction counts. */
 export function buildNoteExtractJs(requestedNoteId = '', webHost = 'www.xiaohongshu.com') {
     const encodedNoteId = JSON.stringify(String(requestedNoteId || ''));
     const encodedWebHost = JSON.stringify(String(webHost || 'www.xiaohongshu.com'));
@@ -55,12 +52,18 @@ export function buildNoteExtractJs(requestedNoteId = '', webHost = 'www.xiaohong
         }
         const note = getStructuredNote()
 
-        const title = clean(document.querySelector('#detail-title, .title'))
+        // Scope generic selectors to the active note, away from recommendations.
+        const scope = document.querySelector('#noteContainer')
+        const title = (scope
+          ? clean(scope.querySelector('#detail-title, .title'))
+          : clean(document.querySelector('#detail-title')))
           || cleanValue(note?.title ?? note?.displayTitle ?? note?.display_title)
-        const desc = clean(document.querySelector('#detail-desc, .desc, .note-text'))
+        const desc = (scope
+          ? clean(scope.querySelector('#detail-desc, .desc, .note-text'))
+          : clean(document.querySelector('#detail-desc, .note-text')))
           || cleanValue(note?.desc ?? note?.content)
-        const authorLink = document.querySelector(
-          '.author-wrapper a[href*="/user/profile/"], a.username[href*="/user/profile/"], a[href*="/user/profile/"]'
+        const authorLink = (scope || document).querySelector(
+          '.author-wrapper a[href*="/user/profile/"], a.username[href*="/user/profile/"]'
         )
         const authorHref = authorLink?.getAttribute('href') || ''
         const authorPath = authorHref.match(/\\/user\\/profile\\/([^/?#]+)/)
@@ -68,7 +71,7 @@ export function buildNoteExtractJs(requestedNoteId = '', webHost = 'www.xiaohong
         const authorId = cleanValue(
           structuredUser.userId ?? structuredUser.user_id ?? structuredUser.id ?? note?.userId ?? authorPath?.[1]
         )
-        const author = clean(document.querySelector('.username, .author-wrapper .name'))
+        const author = clean((scope || document).querySelector('.username, .author-wrapper .name'))
           || cleanValue(structuredUser.nickname ?? structuredUser.nickName ?? structuredUser.name)
         const authorUrl = authorId
           ? 'https://' + activeWebHost + '/user/profile/' + encodeURIComponent(authorId)
@@ -76,7 +79,9 @@ export function buildNoteExtractJs(requestedNoteId = '', webHost = 'www.xiaohong
 
         // Scope to .interact-container so comment action counts are never
         // mistaken for the note's top-level engagement counts.
-        const likes = clean(document.querySelector('.interact-container .like-wrapper .count'))
+        const likeNode = document.querySelector('.interact-container .like-wrapper .count')
+        const likes = clean(likeNode)
+        const likesPresent = Boolean(likeNode)
         const collects = clean(document.querySelector('.interact-container .collect-wrapper .count'))
         const comments = clean(document.querySelector('.interact-container .chat-wrapper .count'))
 
@@ -190,6 +195,7 @@ export function buildNoteExtractJs(requestedNoteId = '', webHost = 'www.xiaohong
           published_at: publishedAt,
           published_at_source: publishedAt ? 'initial_state' : '',
           likes,
+          likesPresent,
           collects,
           comments,
           tags,
@@ -199,6 +205,135 @@ export function buildNoteExtractJs(requestedNoteId = '', webHost = 'www.xiaohong
     `;
 }
 export const NOTE_EXTRACT_JS = buildNoteExtractJs();
+// A loaded bar renders a zero collect/comment count as its localized label,
+// and a zero like count as either its label ('赞' / 'Like') or an empty string.
+// So an empty like count only means 0 once the other two counts have loaded;
+// anything else unrecognised is unknown, never 0 — the body can render before the bar.
+const ZERO_LABEL_PATTERNS = {
+    likes: /^(?:赞|like|likes)$/i,
+    collects: /^(?:收藏|collect|collects|favorite|favorites|save|saves|star|stars)$/i,
+    comments: /^(?:评论|comment|comments)$/i,
+};
+const COUNT_FIELDS = Object.keys(ZERO_LABEL_PATTERNS);
+const COUNT_POLL_ATTEMPTS = 10;
+const COUNT_POLL_INTERVAL_S = 1;
+const XHS_NOTE_SITE = {
+    site: 'xiaohongshu',
+    displayName: 'Xiaohongshu',
+    webHost: 'www.xiaohongshu.com',
+    cookieRoot: 'xiaohongshu.com',
+    allowedHosts: ['xiaohongshu.com', 'www.xiaohongshu.com'],
+};
+function unloadedCounts(d) {
+    const recognised = (field) => {
+        const val = String(d[field] || '').trim();
+        return /^\d/.test(val) || ZERO_LABEL_PATTERNS[field].test(val);
+    };
+    const missing = ['collects', 'comments'].filter((field) => !recognised(field));
+    if (!recognised('likes') && (missing.length || d.likes || !d.likesPresent))
+        missing.unshift('likes');
+    return missing;
+}
+const countValue = (v) => /^\d/.test(v) ? v : '0';
+
+export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
+    const {
+        site = 'xiaohongshu',
+        displayName = 'Xiaohongshu',
+        webHost = 'www.xiaohongshu.com',
+        cookieRoot = 'xiaohongshu.com',
+        allowedHosts = [cookieRoot, webHost],
+        signedUrlHint,
+    } = siteConfig;
+    const commandId = `${site}/note`;
+    const commandLabel = `${site} note`;
+    const raw = String(kwargs['note-id']);
+    const noteId = parseNoteId(raw);
+    const url = buildNoteUrl(raw, {
+        commandName: commandLabel,
+        cookieRoot,
+        ...(signedUrlHint ? { signedUrlHint } : {}),
+    });
+    // readXhsDetailPage paces the navigation and retries once through a
+    // cooldown if risk control soft-blocks the page (throws SECURITY_BLOCK
+    // when still blocked after the retry).
+    const extractJs = buildNoteExtractJs(noteId, webHost);
+    const data = await readXhsDetailPage(page, {
+        url,
+        extractJs,
+        siteName: displayName,
+        securityHelp: /^https?:\/\//.test(raw)
+            ? 'The page may be temporarily restricted. Try again later or from a different session.'
+            : 'Try using a full URL from search results (with xsec_token) instead of a bare note ID.',
+    });
+    if (!data || typeof data !== 'object') {
+        throw new EmptyResultError(commandId, 'Unexpected evaluate response');
+    }
+    if (data.loginWall) {
+        throw new AuthRequiredError(webHost, 'Note content requires login');
+    }
+    if (data.notFound) {
+        throw new EmptyResultError(commandId, `Note ${noteId} not found or unavailable — it may have been deleted or restricted`);
+    }
+    const d = data;
+    // A note may legitimately have no title, but a real note page always
+    // renders an author. If both are missing, the page failed to load.
+    if (!d.title && !d.author) {
+        throw new EmptyResultError(commandId, 'The note page loaded without visible content. The note may be deleted or restricted.');
+    }
+    for (let i = 0; i < COUNT_POLL_ATTEMPTS && unloadedCounts(d).length; i++) {
+        await page.wait({ time: COUNT_POLL_INTERVAL_S });
+        const fresh = await page.evaluate(extractJs);
+        if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) {
+            throw new CommandExecutionError('Unexpected note response while waiting for interaction counts');
+        }
+        if (fresh.securityBlock) {
+            throw new CliError('SECURITY_BLOCK', `${displayName} blocked the note while interaction counts were loading.`);
+        }
+        if (fresh.loginWall) {
+            throw new AuthRequiredError(webHost, 'Note content requires login');
+        }
+        if (fresh.notFound) {
+            throw new EmptyResultError(commandId, `Note ${noteId} is no longer available`);
+        }
+        let currentUrl;
+        try { currentUrl = new URL(fresh.pageUrl); } catch { /* rejected below */ }
+        if (!currentUrl || !allowedHosts.includes(currentUrl.hostname)
+            || parseNoteId(currentUrl.href) !== noteId) {
+            throw new CommandExecutionError('The note page changed while interaction counts were loading');
+        }
+        for (const field of [...COUNT_FIELDS, 'likesPresent'])
+            d[field] = fresh[field];
+    }
+    const missing = unloadedCounts(d);
+    if (missing.length) {
+        throw new CliError(
+            'COUNTS_NOT_LOADED',
+            `${commandLabel}: the interaction bar did not load ${missing.join(', ')}`,
+            'Keep the browser automation window visible (not minimized or covered) and retry later.',
+        );
+    }
+    const rows = [
+        { field: 'id', value: d.id || noteId },
+        { field: 'url', value: d.url || `https://${webHost}/explore/${encodeURIComponent(noteId)}` },
+        { field: 'title', value: d.title || '' },
+        { field: 'author', value: d.author || '' },
+        { field: 'author_id', value: d.author_id || '' },
+        { field: 'author_url', value: d.author_url || '' },
+        { field: 'published_at', value: d.published_at || '' },
+        { field: 'published_at_source', value: d.published_at_source || '' },
+        { field: 'content', value: d.desc || '' },
+        { field: 'likes', value: countValue(d.likes || '') },
+        { field: 'collects', value: countValue(d.collects || '') },
+        { field: 'comments', value: countValue(d.comments || '') },
+        { field: 'media', value: Array.isArray(d.media) ? d.media : [] },
+    ];
+    if (d.tags?.length) {
+        rows.push({ field: 'tags', value: d.tags.join(', ') });
+    }
+    return rows;
+}
+
 export const command = cli({
     site: 'xiaohongshu',
     name: 'note',
@@ -211,54 +346,5 @@ export const command = cli({
         { name: 'note-id', required: true, positional: true, help: 'Full Xiaohongshu note URL with xsec_token' },
     ],
     columns: ['field', 'value'],
-    func: async (page, kwargs) => {
-        const raw = String(kwargs['note-id']);
-        const noteId = parseNoteId(raw);
-        const url = buildNoteUrl(raw, { commandName: 'xiaohongshu note' });
-        await page.goto(url);
-        await page.wait({ time: 2 + Math.random() * 3 });
-        const data = await page.evaluate(buildNoteExtractJs(noteId));
-        if (!data || typeof data !== 'object') {
-            throw new EmptyResultError('xiaohongshu/note', 'Unexpected evaluate response');
-        }
-        if (data.securityBlock) {
-            throw new CliError('SECURITY_BLOCK', 'Xiaohongshu security block: the note detail page was blocked by risk control.', /^https?:\/\//.test(raw)
-                ? 'The page may be temporarily restricted. Try again later or from a different session.'
-                : 'Try using a full URL from search results (with xsec_token) instead of a bare note ID.');
-        }
-        if (data.loginWall) {
-            throw new AuthRequiredError('www.xiaohongshu.com', 'Note content requires login');
-        }
-        if (data.notFound) {
-            throw new EmptyResultError('xiaohongshu/note', `Note ${noteId} not found or unavailable — it may have been deleted or restricted`);
-        }
-        const d = data;
-        // XHS renders placeholder text like "赞"/"收藏"/"评论" when count is 0;
-        // normalize to '0' unless the value looks numeric.
-        const numOrZero = (v) => /^\d+/.test(v) ? v : '0';
-        // Title + author are always present on a real note page.
-        // If both are missing, the page likely failed to load properly.
-        if (!d.title && !d.author) {
-            throw new EmptyResultError('xiaohongshu/note', 'The note page loaded without visible content. The note may be deleted or restricted.');
-        }
-        const rows = [
-            { field: 'id', value: d.id || noteId },
-            { field: 'url', value: d.url || `https://www.xiaohongshu.com/explore/${encodeURIComponent(noteId)}` },
-            { field: 'title', value: d.title || '' },
-            { field: 'author', value: d.author || '' },
-            { field: 'author_id', value: d.author_id || '' },
-            { field: 'author_url', value: d.author_url || '' },
-            { field: 'published_at', value: d.published_at || '' },
-            { field: 'published_at_source', value: d.published_at_source || '' },
-            { field: 'content', value: d.desc || '' },
-            { field: 'likes', value: numOrZero(d.likes || '') },
-            { field: 'collects', value: numOrZero(d.collects || '') },
-            { field: 'comments', value: numOrZero(d.comments || '') },
-            { field: 'media', value: Array.isArray(d.media) ? d.media : [] },
-        ];
-        if (d.tags?.length) {
-            rows.push({ field: 'tags', value: d.tags.join(', ') });
-        }
-        return rows;
-    },
+    func: async (page, kwargs) => runNote(page, kwargs, XHS_NOTE_SITE),
 });
